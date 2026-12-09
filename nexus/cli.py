@@ -10,17 +10,19 @@ console = Console()
 async def show_status(redis_url: str):
     broker = RedisBroker(redis_url)
     collector = TelemetryCollector(broker)
-    data = await collector.collect_snapshot()
+    try:
+        data = await collector.collect_snapshot()
 
-    table = Table(title="⚡ Nexus Queue Telemetry Dashboard")
-    table.add_column("Queue / Stream", style="cyan", no_wrap=True)
-    table.add_column("Depth (Messages)", style="magenta")
+        table = Table(title="Nexus Queue Telemetry Dashboard")
+        table.add_column("Queue / Stream", style="cyan", no_wrap=True)
+        table.add_column("Depth (Messages)", style="magenta")
 
-    for q, depth in data["queues"].items():
-        table.add_row(q.capitalize(), str(depth))
+        for q, depth in data["queues"].items():
+            table.add_row(q.capitalize(), str(depth))
 
-    console.print(table)
-    await broker.close()
+        console.print(table)
+    finally:
+        await broker.close()
 
 def main():
     parser = argparse.ArgumentParser(description="Nexus Task Orchestrator CLI")
