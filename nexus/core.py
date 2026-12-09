@@ -1,5 +1,5 @@
-import functools
-from typing import Any, Callable, Optional
+import time
+from typing import Callable
 from nexus.broker import RedisBroker
 from nexus.models import TaskDefinition, TaskPriority
 from nexus.worker import NexusWorker
@@ -23,7 +23,8 @@ class NexusTask:
         return await self.app.broker.enqueue(task)
 
     async def delay_until(self, delay_seconds: float, *args, **kwargs) -> str:
-        import time
+        if delay_seconds < 0:
+            raise ValueError("delay_seconds must be non-negative")
         task = TaskDefinition(
             name=self.name,
             args=list(args),
@@ -44,6 +45,8 @@ class NexusApp:
 
     def task(self, priority: str = "default", max_retries: int = 3):
         p = TaskPriority(priority)
+        if max_retries < 0:
+            raise ValueError("max_retries must be non-negative")
         def decorator(fn: Callable):
             name = fn.__name__
             wrapped = NexusTask(self, fn, name, p, max_retries)

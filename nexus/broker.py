@@ -1,17 +1,64 @@
 import json
 import time
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict
 import redis.asyncio as redis
-from nexus.models import TaskDefinition, TaskPriority, TaskResult, TaskStatus
+from nexus.models import TaskDefinition, TaskPriority, TaskResult
+
+SENSITIVE_KEY_PATTERNS = (
+    "password",
+    "token",
+    "secret",
+    "api_key",
+    "private_key",
+    "auth",
+    "key",
+    "credential",
+    "cookie",
+)
+
+
+def _redact_sensitive(value: Any, _depth: int = 0) -> Any:
+    """Recursively redact sensitive fields before persisting payloads to the DLQ."""
+    if _depth > 16:
+        return "[REDACTED_DEPTH_LIMIT]"
+    if isinstance(value, dict):
+        return {
+            k: (
+                "[REDACTED]"
+                if isinstance(k, str) and any(s in k.lower() for s in SENSITIVE_KEY_PATTERNS)
+                else _redact_sensitive(v, _depth + 1)
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_sensitive(item, _depth + 1) for item in value]
+    return value
+
 
 class RedisBroker:
-    def __init__(self, redis_url: str = "redis://localhost:6379/0"):
+    def __init__(
+        self,
+        redis_url: str = "redis://localhost:6379/0",
+        socket_connect_timeout: float = 5.0,
+        socket_timeout: float = 10.0,
+        max_dlq_size: int = 10000,
+    ):
+        if max_dlq_size < 1:
+            raise ValueError("max_dlq_size must be at least 1")
         self.redis_url = redis_url
+        self.socket_connect_timeout = socket_connect_timeout
+        self.socket_timeout = socket_timeout
+        self.max_dlq_size = max_dlq_size
         self.client: Optional[redis.Redis] = None
 
     async def connect(self):
         if not self.client:
-            self.client = redis.from_url(self.redis_url, decode_responses=True)
+            self.client = redis.from_url(
+                self.redis_url,
+                decode_responses=True,
+                socket_connect_timeout=self.socket_connect_timeout,
+                socket_timeout=self.socket_timeout,
+            )
 
     async def close(self):
         if self.client:
@@ -42,16 +89,22 @@ class RedisBroker:
         for raw in due_tasks:
             removed = await self.client.zrem("nexus:delayed", raw)
             if removed:
-                task_data = json.loads(raw)
-                p = TaskPriority(task_data.get("priority", "default"))
+                try:
+                    task_data = json.loads(raw)
+                    p = TaskPriority(task_data.get("priority", "default"))
+                except (json.JSONDecodeError, ValueError, TypeError, AttributeError):
+                    continue
                 await self.client.lpush(self._queue_key(p), raw)
 
         # 2. Dequeue by priority order
         for p in priorities:
             raw = await self.client.rpop(self._queue_key(p))
             if raw:
-                data = json.loads(raw)
-                return TaskDefinition(**data)
+                try:
+                    data = json.loads(raw)
+                    return TaskDefinition(**data)
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    continue
         return None
 
     async def mark_completed(self, result: TaskResult):
@@ -63,15 +116,14 @@ class RedisBroker:
     async def mark_dead_letter(self, task: TaskDefinition, error: str):
         await self.connect()
         data = task.model_dump()
-        # Redact sensitive parameters in dead letter queue to prevent credential leaks
-        if "kwargs" in data and isinstance(data["kwargs"], dict):
-            sensitive_patterns = {"password", "token", "secret", "api_key", "private_key", "auth", "key"}
-            data["kwargs"] = {
-                k: ("[REDACTED]" if any(s in k.lower() for s in sensitive_patterns) else v)
-                for k, v in data["kwargs"].items()
-            }
+        # Recursively redact sensitive parameters in dead letter queue to prevent credential leaks
+        if "kwargs" in data:
+            data["kwargs"] = _redact_sensitive(data["kwargs"])
+        if "args" in data:
+            data["args"] = _redact_sensitive(data["args"])
         data["last_error"] = error
         await self.client.lpush("nexus:dlq", json.dumps(data))
+        await self.client.ltrim("nexus:dlq", 0, self.max_dlq_size - 1)
         await self.client.hincrby("nexus:stats", "dead_letter", 1)
 
     async def get_queue_depths(self) -> Dict[str, int]:
